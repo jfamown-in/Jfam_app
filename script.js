@@ -2260,10 +2260,35 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  const addressGpsBtn = event.target.closest('[data-address-gps-prefix]');
+  if (addressGpsBtn) {
+    event.preventDefault();
+    openInAppAddressPicker(addressGpsBtn.dataset.addressGpsPrefix, { autoLocate: true });
+    return;
+  }
+
+  const addressPreviewBtn = event.target.closest('[data-address-map-preview]');
+  if (addressPreviewBtn) {
+    event.preventDefault();
+    openInAppAddressPicker(addressPreviewBtn.dataset.addressMapPreview);
+    return;
+  }
+
   const addressMapBtn = event.target.closest('[data-address-map-prefix]');
   if (addressMapBtn) {
     event.preventDefault();
     openAddressMap(addressMapBtn.dataset.addressMapPrefix);
+    return;
+  }
+
+  const savedAddressInAppBtn = event.target.closest('[data-saved-address-map-id]');
+  if (savedAddressInAppBtn) {
+    event.preventDefault();
+    event.stopPropagation();
+    const addressId = Number(savedAddressInAppBtn.dataset.savedAddressMapId);
+    if (Number.isFinite(addressId)) {
+      openSavedAddressOnMap(addressId);
+    }
     return;
   }
 
@@ -4695,7 +4720,7 @@ function closeDcAddressForm() {
 
 function saveDcAddress() {
   const name = document.getElementById('dcAddressName')?.value.trim();
-  const mobile = document.getElementById('dcAddressMobile')?.value.trim();
+  const mobile = mrNormalizeMobile(document.getElementById('dcAddressMobile')?.value);
   const house = document.getElementById('dcAddressHouse')?.value.trim();
   const street = document.getElementById('dcAddressStreet')?.value.trim();
   const town = document.getElementById('dcAddressTown')?.value.trim();
@@ -4705,8 +4730,14 @@ function saveDcAddress() {
     return;
   }
 
+  if (!mrIsValidMobile(mobile)) {
+    alert("Please enter a valid 10 digit mobile number");
+    return;
+  }
+
   const id = Date.now();
   const addresses = getSavedAddresses();
+  const coords = getSelectedAddressCoords('dcAddress');
   addresses.push({
     id,
     name,
@@ -4716,7 +4747,8 @@ function saveDcAddress() {
     street,
     town,
     city: 'Pilani',
-    state: 'Rajasthan'
+    state: 'Rajasthan',
+    ...coords
   });
 
   setSavedAddresses(addresses);
@@ -4808,6 +4840,10 @@ function setActiveScreen(screenName, options = {}) {
   bottomNavItems.forEach(item =>
     item.classList.toggle('active', item.dataset.goScreen === screenName)
   );
+
+  if (['profileAddresses', 'cartAddress', 'address', 'checkout', 'deliveryControl'].includes(screenName)) {
+    requestAnimationFrame(() => mrMountVisibleAddressMiniMaps());
+  }
 
   // 🔥 ADD THIS BLOCK
   if (screenName === 'productDetail') {
@@ -5757,6 +5793,13 @@ function mrSavedAddressKey(address) {
     .join("|");
 }
 
+function mrNormalizeCoordinate(value, min, max) {
+  if (value === null || value === undefined || value === "") return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  return num;
+}
+
 function mrNormalizeSavedAddresses(addresses = []) {
   const uniqueAddresses = new Map();
 
@@ -5779,7 +5822,9 @@ function mrNormalizeSavedAddresses(addresses = []) {
       street: String(address.street || "").trim(),
       town: String(address.town || "").trim(),
       city: String(address.city || "Pilani").trim(),
-      state: String(address.state || "Rajasthan").trim()
+      state: String(address.state || "Rajasthan").trim(),
+      latitude: mrNormalizeCoordinate(address.latitude, -90, 90),
+      longitude: mrNormalizeCoordinate(address.longitude, -180, 180)
     };
     const key = mrSavedAddressKey(cleanAddress);
     if (!key) return;
@@ -5799,7 +5844,9 @@ function mrSavedAddressRowToItem(row) {
     street: row.street || "",
     town: row.town || "",
     city: row.city || "Pilani",
-    state: row.state || "Rajasthan"
+    state: row.state || "Rajasthan",
+    latitude: mrNormalizeCoordinate(row.latitude, -90, 90),
+    longitude: mrNormalizeCoordinate(row.longitude, -180, 180)
   };
 }
 
@@ -5822,28 +5869,55 @@ async function mrSyncSavedAddressesToDatabase(addresses = mrReadSavedAddresses()
     town: address.town,
     city: address.city,
     state: address.state,
+    latitude: mrNormalizeCoordinate(address.latitude, -90, 90),
+    longitude: mrNormalizeCoordinate(address.longitude, -180, 180),
     updated_at: new Date().toISOString()
   }));
 
-  const { error: deleteError } = await sb
-    .from("saved_addresses")
-    .delete()
-    .eq("user_id", userId);
+  if (rows.length === 0) {
+    const { error: deleteError } = await sb
+      .from("saved_addresses")
+      .delete()
+      .eq("user_id", userId);
 
-  if (deleteError) {
-    console.log(deleteError);
+    if (deleteError) {
+      console.log(deleteError);
+      return false;
+    }
+    return true;
+  }
+
+  const { error: upsertError } = await sb
+    .from("saved_addresses")
+    .upsert(rows, { onConflict: "user_id,address_key" });
+
+  if (upsertError) {
+    console.log(upsertError);
     return false;
   }
 
-  if (rows.length === 0) return true;
-
-  const { error: insertError } = await sb
+  const activeKeys = new Set(rows.map(row => row.address_key));
+  const { data: existingRows, error: fetchError } = await sb
     .from("saved_addresses")
-    .insert(rows);
+    .select("address_key")
+    .eq("user_id", userId);
 
-  if (insertError) {
-    console.log(insertError);
-    return false;
+  if (!fetchError && Array.isArray(existingRows)) {
+    const removedKeys = existingRows
+      .map(row => row.address_key)
+      .filter(key => key && !activeKeys.has(key));
+
+    if (removedKeys.length > 0) {
+      const { error: pruneError } = await sb
+        .from("saved_addresses")
+        .delete()
+        .eq("user_id", userId)
+        .in("address_key", removedKeys);
+
+      if (pruneError) {
+        console.log(pruneError);
+      }
+    }
   }
 
   return true;
@@ -5864,7 +5938,7 @@ async function mrHydrateSavedAddressesFromDatabase({ preferLocal = false, forceR
 
   const { data, error } = await sb
     .from("saved_addresses")
-    .select("local_id,name,mobile,pin,house,street,town,city,state,created_at")
+    .select("local_id,name,mobile,pin,house,street,town,city,state,latitude,longitude,created_at")
     .eq("user_id", userId)
     .order("created_at", { ascending: true });
 
@@ -6019,6 +6093,23 @@ async function mrFindLoginProfile({ mobile = "", email = "" } = {}) {
   return Array.isArray(data) ? data[0] || null : data || null;
 }
 
+async function mrCheckSignupAvailability({ mobile = "", email = "" } = {}) {
+  const sb = mrGetSupabase();
+  if (!sb) return { data: null, error: new Error("Supabase client unavailable") };
+
+  const { data, error } = await sb.rpc("check_signup_availability", {
+    p_mobile: mrNormalizeMobile(mobile) || null,
+    p_email: mrNormalizeEmail(email) || null
+  });
+
+  if (error) {
+    console.log(error);
+    return { data: null, error };
+  }
+
+  return { data: data || { mobile_taken: false, email_taken: false }, error: null };
+}
+
 async function mrLoadProfileByUserId(userId) {
   const sb = mrGetSupabase();
   if (!sb || !userId) return null;
@@ -6070,15 +6161,15 @@ async function mrUpsertProfileForUser(userId, profile) {
 }
 
 async function mrUpdateProfileInDatabase(profile) {
-  if (localStorage.getItem("isLoggedIn") !== "true") return null;
+  if (localStorage.getItem("isLoggedIn") !== "true") return { data: null, error: null };
 
   const sb = mrGetSupabase();
   const userId = await mrGetCurrentAuthUserId();
-  if (!sb || !userId || !profile) return null;
+  if (!sb || !userId || !profile) return { data: null, error: null };
 
   const updates = {
     name: String(profile.name || "").trim(),
-    mobile: mrNormalizeMobile(profile.mobile),
+    mobile: mrNormalizeMobile(profile.mobile) || null,
     email: mrNormalizeEmail(profile.email || localStorage.getItem("userEmail"))
   };
 
@@ -6091,10 +6182,10 @@ async function mrUpdateProfileInDatabase(profile) {
 
   if (error) {
     console.log(error);
-    return null;
+    return { data: null, error };
   }
 
-  return data;
+  return { data, error: null };
 }
 
 async function mrSendEmailOtp(email, createUser = false) {
@@ -6466,7 +6557,7 @@ function startResendOtpTimer() {
   const btn = document.querySelector(".resend-otp-btn");
   if (!btn) return;
 
-  resendOtpSecondsLeft = 15;
+  resendOtpSecondsLeft = 16;
   updateOtpResendTimerDisplay();
 
   if (resendOtpTimer) {
@@ -6600,15 +6691,28 @@ async function verifyOtpAuto() {
   }
 
   const userId = data?.user?.id;
+  let pendingProfile = null;
+  try {
+    pendingProfile = JSON.parse(localStorage.getItem("pendingLoginProfile")) || null;
+  } catch (error) {
+    pendingProfile = null;
+  }
+
   let profile = await mrLoadProfileByUserId(userId);
   if (!profile) {
-    try {
-      profile = JSON.parse(localStorage.getItem("pendingLoginProfile")) || null;
-    } catch (error) {
-      profile = null;
-    }
-
+    profile = pendingProfile;
     const savedProfile = await mrUpsertProfileForUser(userId, profile);
+    if (savedProfile) profile = savedProfile;
+  } else if (
+    pendingProfile &&
+    mrNormalizeEmail(pendingProfile.email) === mrNormalizeEmail(profile.email) &&
+    !profile.dob &&
+    pendingProfile.dob
+  ) {
+    const savedProfile = await mrUpsertProfileForUser(userId, {
+      ...profile,
+      dob: pendingProfile.dob
+    });
     if (savedProfile) profile = savedProfile;
   }
 
@@ -6618,6 +6722,7 @@ async function verifyOtpAuto() {
     return;
   }
 
+  localStorage.removeItem("pendingLoginProfile");
   mrCacheProfile(profile);
   await mrHydrateCartFromDatabase({ preferLocal: true });
   await mrHydrateWishlistFromDatabase({ preferLocal: true });
@@ -6640,12 +6745,23 @@ async function verifyOtpAuto() {
 // Initialize OTP boxes when page loads
 setupOtpBoxes();
 
+let isResendingOtp = false;
 document.querySelector(".resend-otp-btn")?.addEventListener("click", async event => {
   event.preventDefault();
+  if (isResendingOtp || resendOtpSecondsLeft > 0) return;
+
+  const btn = event.currentTarget;
   const email = localStorage.getItem("loginEmail");
-  if (email) {
+  if (!email) return;
+
+  isResendingOtp = true;
+  if (btn) btn.disabled = true;
+  try {
     const sent = await mrSendEmailOtp(email, false);
-    if (!sent) return;
+    if (!sent) {
+      if (btn && resendOtpSecondsLeft <= 0) btn.disabled = false;
+      return;
+    }
     startResendOtpTimer();
     alert("OTP resent to your email");
     const otpBoxes = document.querySelectorAll(".otp-box");
@@ -6654,6 +6770,8 @@ document.querySelector(".resend-otp-btn")?.addEventListener("click", async event
       b.classList.remove("filled");
     });
     otpBoxes[0]?.focus();
+  } finally {
+    isResendingOtp = false;
   }
 });
 
@@ -6672,9 +6790,12 @@ document.querySelectorAll(".create-account-link").forEach(btn => {
   }, true);
 });
 
+let isCreatingAccount = false;
 document.querySelector(".create-btn")?.addEventListener("click", async event => {
   event.preventDefault();
   event.stopImmediatePropagation();
+
+  if (isCreatingAccount) return;
 
   const inputs = document.querySelectorAll("#register-screen .register-line-input");
   const name = inputs[0]?.value.trim();
@@ -6697,43 +6818,64 @@ document.querySelector(".create-btn")?.addEventListener("click", async event => 
     return;
   }
 
-  const existing = await mrFindLoginProfile({ email });
-  if (existing) {
-    alert("Account already exists. Please login with OTP.");
-    setActiveScreen("login");
-    return;
-  }
+  const createBtn = event.currentTarget;
+  isCreatingAccount = true;
+  if (createBtn) createBtn.disabled = true;
 
-  const sb = mrGetSupabase();
-  if (!sb) return;
+  try {
+    const { data: availability, error: availabilityError } =
+      await mrCheckSignupAvailability({ mobile, email });
 
-  const { error } = await sb.auth.signInWithOtp({
-    email,
-    options: {
-      shouldCreateUser: true,
-      data: { name, mobile, dob }
+    if (availabilityError) {
+      alert("Could not verify account details right now. Please try again.");
+      return;
     }
-  });
 
-  if (error) {
-    console.log(error);
-    alert(error.message);
-    return;
+    if (availability?.email_taken) {
+      alert("Account already exists with this email. Please login with OTP.");
+      setActiveScreen("login");
+      return;
+    }
+
+    if (availability?.mobile_taken) {
+      alert("This mobile number is already registered with another account. Please sign in or use a different mobile number.");
+      return;
+    }
+
+    const sb = mrGetSupabase();
+    if (!sb) return;
+
+    const { error } = await sb.auth.signInWithOtp({
+      email,
+      options: {
+        shouldCreateUser: true,
+        data: { name, mobile, dob }
+      }
+    });
+
+    if (error) {
+      console.log(error);
+      alert(error.message);
+      return;
+    }
+
+    const profile = {
+      name,
+      mobile,
+      email,
+      dob
+    };
+
+    localStorage.setItem("pendingLoginProfile", JSON.stringify(profile));
+    localStorage.setItem("loginEmail", email);
+    alert("OTP sent to your email. Enter OTP to complete registration.");
+    resetOtpBoxes();
+    setActiveScreen("otp");
+    startResendOtpTimer();
+  } finally {
+    isCreatingAccount = false;
+    mrUpdateRegisterButton();
   }
-
-  const profile = {
-    name,
-    mobile,
-    email,
-    dob
-  };
-
-  localStorage.setItem("pendingLoginProfile", JSON.stringify(profile));
-  localStorage.setItem("loginEmail", email);
-  alert("OTP sent to your email. Enter OTP to complete registration.");
-  resetOtpBoxes();
-  setActiveScreen("otp");
-  startResendOtpTimer();
 }, true);
     const mobileInput = document.querySelector('.login-input:nth-child(2)');
     const otpBtn = document.querySelector('.get-otp-btn');
@@ -7172,28 +7314,53 @@ function loadEditProfileData() {
 const updateBtn = document.querySelector('.update-btn');
 
 updateBtn.addEventListener('click', async () => {
-  const name = document.getElementById('edit-name').value;
-  const mobile = document.getElementById('edit-mobile').value;
+  const name = document.getElementById('edit-name').value.trim();
+  const rawMobile = document.getElementById('edit-mobile').value.trim();
+  const mobile = mrNormalizeMobile(rawMobile);
   const email = localStorage.getItem('userEmail');
 
-  localStorage.setItem('userName', name);
-  localStorage.setItem('userMobile', mobile);
-  localStorage.setItem('currentUserKey', email || mobile || name);
+  if (rawMobile && !mrIsValidMobile(mobile)) {
+    alert("Please enter a valid 10 digit mobile number");
+    return;
+  }
 
-  localStorage.setItem("isLoggedIn", "true");
-const savedProfile = await mrUpdateProfileInDatabase({ name, mobile, email });
-if (savedProfile) {
-  mrCacheProfile(savedProfile);
-} // 🔥 IMPORTANT
-updateNavbar(); // 🔥 UI update
-updateProfile(); // 🔥 ADD THIS
+  updateBtn.disabled = true;
+  try {
+    const { data: savedProfile, error: updateError } =
+      await mrUpdateProfileInDatabase({ name, mobile, email });
 
-  setActiveScreen('profileSuccess');
+    if (updateError) {
+      if (
+        updateError.code === "23505" ||
+        /duplicate|unique/i.test(String(updateError.message || ""))
+      ) {
+        alert("This mobile number is already registered with another account.");
+      } else {
+        alert("Could not update profile right now. Please try again.");
+      }
+      return;
+    }
 
-  // 2 sec baad automatically profile screen pe
-  setTimeout(() => {
-    setActiveScreen('profile');
-  }, 2000);
+    if (savedProfile) {
+      mrCacheProfile(savedProfile);
+    } else {
+      localStorage.setItem('userName', name);
+      localStorage.setItem('userMobile', mobile);
+      localStorage.setItem('currentUserKey', email || mobile || name);
+    }
+
+    updateNavbar();
+    updateProfile();
+
+    setActiveScreen('profileSuccess');
+
+    // 2 sec baad automatically profile screen pe
+    setTimeout(() => {
+      setActiveScreen('profile');
+    }, 2000);
+  } finally {
+    updateBtn.disabled = false;
+  }
 });
 // Subscription plan modal content: same modal, different feature list per plan.
 const planModal = document.getElementById('planModal');
@@ -9677,6 +9844,7 @@ function renderCartAddressPage() {
           <p>${address.house}, ${address.street}</p>
           <p>${address.town ? `${address.town}, ` : ""}${address.city}, ${address.state} - ${address.pin}</p>
           <p>Mobile: <strong>${address.mobile}</strong></p>
+          ${renderSavedAddressPinPreview(address, 'cart')}
 
           <div class="address-actions">
             <button type="button" data-remove-address="${address.id}">REMOVE</button>
@@ -9687,6 +9855,7 @@ function renderCartAddressPage() {
       </article>
     `).join("")}
   `;
+  requestAnimationFrame(() => mrMountVisibleAddressMiniMaps());
 
   document
     .querySelectorAll('[name="cartSelectedAddress"]')
@@ -10991,35 +11160,42 @@ function loadCheckout() {
 // NAME VALIDATION
 // =========================
 
-document.getElementById("addressName")?.addEventListener("input", (e) => {
-  let value = e.target.value.replace(/[^a-zA-Z\s]/g, "");
-  value = value.replace(/\b\w/g, char => char.toUpperCase());
-  e.target.value = value;
-});
-
-document.getElementById("addressMobile")?.addEventListener("input", (e) => {
-  let value = e.target.value.replace(/\D/g, "");
-  value = value.slice(0, 10);
-  e.target.value = value;
-});
-
-
-renderAddresses();
-
-/* ADDRESS SYSTEM */
-
 const MAP_VERIFY_PREFIXES = [
   'address',
   'cartAddress',
   'profileAddress',
   'dcAddress'
 ];
+
+MAP_VERIFY_PREFIXES.forEach(prefix => {
+  document.getElementById(`${prefix}Name`)?.addEventListener("input", (e) => {
+    let value = e.target.value.replace(/[^a-zA-Z\s]/g, "");
+    value = value.replace(/\b\w/g, char => char.toUpperCase());
+    e.target.value = value;
+  });
+
+  document.getElementById(`${prefix}Mobile`)?.addEventListener("input", (e) => {
+    let value = e.target.value.replace(/\D/g, "");
+    value = value.slice(0, 10);
+    e.target.value = value;
+  });
+});
+
+/* ADDRESS SYSTEM */
+
 const PILANI_MAP_CENTER = [28.3639, 75.5878];
 const PILANI_SERVICE_RADIUS_KM = 15;
 let activeAddressMapPrefix = null;
+let activeSavedAddressMapId = null;
 let addressPickerMap = null;
 let addressPickerMarker = null;
+let addressPickerAccuracyCircle = null;
 let selectedMapAddress = null;
+let latestMapSelectionId = 0;
+let activeReverseGeocodeController = null;
+const mrAddressMiniMaps = new Map();
+
+renderAddresses();
 
 function getAddressFormData(prefix) {
   const read = (field, fallback = "") =>
@@ -11075,9 +11251,73 @@ function setPendingAddressText(prefix, text) {
   sessionStorage.setItem(getAddressPendingKey(prefix), text);
 }
 
+function getAddressCoordsKey(prefix) {
+  return `${prefix}MapCoords`;
+}
+
+function getSelectedAddressCoords(prefix) {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(getAddressCoordsKey(prefix)) || "null");
+    const latitude = mrNormalizeCoordinate(parsed?.latitude, -90, 90);
+    const longitude = mrNormalizeCoordinate(parsed?.longitude, -180, 180);
+    return latitude !== null && longitude !== null
+      ? { latitude, longitude }
+      : { latitude: null, longitude: null };
+  } catch (error) {
+    return { latitude: null, longitude: null };
+  }
+}
+
+function setSelectedAddressCoords(prefix, lat, lon) {
+  const latitude = mrNormalizeCoordinate(lat, -90, 90);
+  const longitude = mrNormalizeCoordinate(lon, -180, 180);
+  if (latitude === null || longitude === null) {
+    sessionStorage.removeItem(getAddressCoordsKey(prefix));
+    return;
+  }
+  sessionStorage.setItem(
+    getAddressCoordsKey(prefix),
+    JSON.stringify({ latitude, longitude })
+  );
+}
+
 function clearAddressMapVerification(prefix) {
   sessionStorage.removeItem(getAddressVerifyKey(prefix));
   sessionStorage.removeItem(getAddressPendingKey(prefix));
+  sessionStorage.removeItem(getAddressCoordsKey(prefix));
+}
+
+function updateAddressFormMiniMapPreview(prefix) {
+  const preview = document.querySelector(`[data-address-map-preview="${prefix}"]`);
+  if (!preview) return;
+
+  const { latitude, longitude } = getSelectedAddressCoords(prefix);
+  if (latitude === null || longitude === null) {
+    const existingKey = preview.dataset.miniMapId;
+    if (existingKey && mrAddressMiniMaps.has(existingKey)) {
+      mrAddressMiniMaps.get(existingKey).remove();
+      mrAddressMiniMaps.delete(existingKey);
+    }
+    preview.hidden = true;
+    preview.innerHTML = "";
+    preview.removeAttribute("data-mini-map-lat");
+    preview.removeAttribute("data-mini-map-lon");
+    return;
+  }
+
+  const mapKey = `form-preview-${prefix}`;
+  preview.hidden = false;
+  preview.dataset.miniMapId = mapKey;
+  preview.dataset.miniMapLat = String(latitude);
+  preview.dataset.miniMapLon = String(longitude);
+  preview.innerHTML = `
+    <div class="saved-address-mini-map-canvas" id="${mapKey}"></div>
+    <div class="saved-address-mini-map-bar">
+      <span>📍 ${latitude.toFixed(5)}, ${longitude.toFixed(5)}</span>
+      <span>Tap to adjust pin</span>
+    </div>
+  `;
+  requestAnimationFrame(() => mrMountVisibleAddressMiniMaps());
 }
 
 function updateAddressMapNote(prefix, status = "idle") {
@@ -11086,6 +11326,8 @@ function updateAddressMapNote(prefix, status = "idle") {
 
   const address = getAddressFormData(prefix);
   const addressText = buildAddressSearchText(address);
+  const coords = getSelectedAddressCoords(prefix);
+  const hasCoords = coords.latitude !== null && coords.longitude !== null;
   const isReady =
     address.name &&
     address.mobile &&
@@ -11093,16 +11335,24 @@ function updateAddressMapNote(prefix, status = "idle") {
     address.street &&
     address.town;
   const isVerified =
-    address.house &&
-    address.street &&
-    address.town &&
-    getVerifiedAddressText(prefix) === addressText;
+    hasCoords ||
+    (
+      address.house &&
+      address.street &&
+      address.town &&
+      getVerifiedAddressText(prefix) === addressText
+    );
 
   mapBtn?.classList.toggle('glow', isReady && !isVerified);
-  note?.classList.toggle('active', isReady && !isVerified);
+  note?.classList.toggle('active', (isReady && !isVerified) || hasCoords);
+  note?.classList.toggle('pinned', hasCoords);
   if (note) {
-    note.textContent = "Select on the map for more exact information";
+    note.textContent = hasCoords
+      ? `📍 Exact GPS pin set (${coords.latitude.toFixed(5)}, ${coords.longitude.toFixed(5)}) — tap map to adjust`
+      : "Select on the map for more exact information";
   }
+
+  updateAddressFormMiniMapPreview(prefix);
 }
 
 function updateAllAddressMapNotes() {
@@ -11111,8 +11361,9 @@ function updateAllAddressMapNotes() {
 
 function openAddressMap(prefix) {
   const address = getAddressFormData(prefix);
+  const coords = getSelectedAddressCoords(prefix);
 
-  if (!address.house || !address.street || !address.town) {
+  if (coords.latitude === null && (!address.house || !address.street || !address.town)) {
     showToast("Tip: map se exact address auto-fill ho jayega");
   }
 
@@ -11125,8 +11376,54 @@ function getAddressMapElements() {
     canvas: document.getElementById('addressMapCanvas'),
     selectedText: document.getElementById('addressMapSelectedText'),
     useBtn: document.getElementById('addressMapUseBtn'),
-    locateBtn: document.getElementById('addressMapLocateBtn')
+    locateBtn: document.getElementById('addressMapLocateBtn'),
+    coordsBar: document.getElementById('addressMapCoordsBar'),
+    coordsBadge: document.getElementById('addressMapCoordsBadge'),
+    externalLink: document.getElementById('addressMapExternalLink')
   };
+}
+
+function updateAddressMapCoordsBar(lat, lon, accuracyMeters = null) {
+  const { coordsBar, coordsBadge, externalLink } = getAddressMapElements();
+  if (!coordsBar || !coordsBadge) return;
+
+  const validLat = mrNormalizeCoordinate(lat, -90, 90);
+  const validLon = mrNormalizeCoordinate(lon, -180, 180);
+  if (validLat === null || validLon === null) {
+    coordsBar.hidden = true;
+    coordsBadge.textContent = "";
+    if (externalLink) externalLink.hidden = true;
+    return;
+  }
+
+  const accText =
+    Number.isFinite(Number(accuracyMeters)) && Number(accuracyMeters) > 0
+      ? ` · ±${Math.round(Number(accuracyMeters))}m`
+      : "";
+  coordsBadge.textContent = `📍 ${validLat.toFixed(6)}, ${validLon.toFixed(6)}${accText}`;
+  if (externalLink) {
+    externalLink.href = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${validLat},${validLon}`)}`;
+    externalLink.hidden = false;
+  }
+  coordsBar.hidden = false;
+}
+
+function setAddressPickerAccuracyCircle(lat, lon, accuracyMeters = null) {
+  if (addressPickerAccuracyCircle && addressPickerMap) {
+    addressPickerMap.removeLayer(addressPickerAccuracyCircle);
+    addressPickerAccuracyCircle = null;
+  }
+  if (!addressPickerMap || !window.L) return;
+  const accuracy = Number(accuracyMeters);
+  if (!Number.isFinite(accuracy) || accuracy <= 0) return;
+
+  addressPickerAccuracyCircle = L.circle([lat, lon], {
+    radius: Math.min(accuracy, 500),
+    color: '#2a78c6',
+    fillColor: '#7fcdf4',
+    fillOpacity: 0.18,
+    weight: 1.5
+  }).addTo(addressPickerMap);
 }
 
 function isWithinPilaniDeliveryArea(lat, lon) {
@@ -11142,54 +11439,166 @@ function isWithinPilaniDeliveryArea(lat, lon) {
   return earthRadiusKm * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))) <= PILANI_SERVICE_RADIUS_KM;
 }
 
+async function getPreciseDevicePosition({ timeoutMs = 8000, desiredAccuracyM = 25 } = {}) {
+  const nativeGeolocation = window.Capacitor?.Plugins?.Geolocation;
+
+  if (nativeGeolocation?.getCurrentPosition) {
+    const permission = await nativeGeolocation.checkPermissions();
+    if (permission.location !== "granted") {
+      const requested = await nativeGeolocation.requestPermissions({ permissions: ["location"] });
+      if (requested.location !== "granted" && requested.coarseLocation !== "granted") {
+        throw new Error("Location permission denied");
+      }
+    }
+
+    if (typeof nativeGeolocation.watchPosition === "function") {
+      return await new Promise((resolve, reject) => {
+        let bestPos = null;
+        let settled = false;
+        let watchId = null;
+
+        const finish = (err, pos) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (watchId !== null) {
+            Promise.resolve(nativeGeolocation.clearWatch({ id: watchId })).catch(() => {});
+          }
+          if (pos) resolve(pos);
+          else reject(err || new Error("Unable to get GPS fix"));
+        };
+
+        const timer = setTimeout(() => {
+          if (bestPos) finish(null, bestPos);
+          else finish(new Error("GPS timeout"));
+        }, timeoutMs);
+
+        Promise.resolve(
+          nativeGeolocation.watchPosition(
+            { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 },
+            (position, err) => {
+              if (err) {
+                if (!bestPos) finish(err, null);
+                return;
+              }
+              if (!position?.coords) return;
+              const acc = Number(position.coords.accuracy);
+              const bestAcc = bestPos ? Number(bestPos.coords.accuracy) : Infinity;
+              if (!bestPos || (Number.isFinite(acc) && acc < bestAcc)) {
+                bestPos = position;
+              }
+              if (Number.isFinite(acc) && acc <= desiredAccuracyM) {
+                finish(null, bestPos);
+              }
+            }
+          )
+        )
+          .then(id => {
+            watchId = id;
+            if (settled && watchId !== null) {
+              Promise.resolve(nativeGeolocation.clearWatch({ id: watchId })).catch(() => {});
+            }
+          })
+          .catch(err => finish(err, null));
+      });
+    }
+
+    return await nativeGeolocation.getCurrentPosition({
+      enableHighAccuracy: true,
+      timeout: timeoutMs,
+      maximumAge: 0
+    });
+  }
+
+  if (!navigator.geolocation) {
+    throw new Error("Location is not supported on this device");
+  }
+
+  if (typeof navigator.geolocation.watchPosition === "function") {
+    return await new Promise((resolve, reject) => {
+      let bestPos = null;
+      let settled = false;
+      let watchId = null;
+
+      const finish = (err, pos) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (watchId !== null) {
+          navigator.geolocation.clearWatch(watchId);
+        }
+        if (pos) resolve(pos);
+        else reject(err || new Error("Unable to get GPS fix"));
+      };
+
+      const timer = setTimeout(() => {
+        if (bestPos) finish(null, bestPos);
+        else finish(new Error("GPS timeout"));
+      }, timeoutMs);
+
+      watchId = navigator.geolocation.watchPosition(
+        position => {
+          if (!position?.coords) return;
+          const acc = Number(position.coords.accuracy);
+          const bestAcc = bestPos ? Number(bestPos.coords.accuracy) : Infinity;
+          if (!bestPos || (Number.isFinite(acc) && acc < bestAcc)) {
+            bestPos = position;
+          }
+          if (Number.isFinite(acc) && acc <= desiredAccuracyM) {
+            finish(null, bestPos);
+          }
+        },
+        err => {
+          if (!bestPos) finish(err, null);
+        },
+        { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 }
+      );
+    });
+  }
+
+  return await new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(resolve, reject, {
+      enableHighAccuracy: true,
+      timeout: timeoutMs,
+      maximumAge: 0
+    });
+  });
+}
+
 async function useCurrentDeviceLocation() {
   const { selectedText, useBtn, locateBtn } = getAddressMapElements();
-  if (!activeAddressMapPrefix) return;
+  if (!activeAddressMapPrefix && !activeSavedAddressMapId) return;
 
-  if (selectedText) selectedText.textContent = "Requesting your location…";
+  if (selectedText) selectedText.textContent = "Locking onto your phone's precise GPS…";
   if (useBtn) useBtn.disabled = true;
   if (locateBtn) locateBtn.disabled = true;
 
   try {
-    const nativeGeolocation = window.Capacitor?.Plugins?.Geolocation;
-    let position;
-
-    if (nativeGeolocation?.getCurrentPosition) {
-      const permission = await nativeGeolocation.checkPermissions();
-      const granted = permission.location === "granted" || permission.coarseLocation === "granted";
-      if (!granted) {
-        const requested = await nativeGeolocation.requestPermissions({ permissions: ["location"] });
-        if (requested.location !== "granted" && requested.coarseLocation !== "granted") {
-          throw new Error("Location permission denied");
-        }
-      }
-      position = await nativeGeolocation.getCurrentPosition({
-        enableHighAccuracy: true,
-        timeout: 12000,
-        maximumAge: 30000
-      });
-    } else if (navigator.geolocation) {
-      position = await new Promise((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(resolve, reject, {
-          enableHighAccuracy: true,
-          timeout: 12000,
-          maximumAge: 30000
-        });
-      });
-    } else {
-      throw new Error("Location is not supported on this device");
-    }
-
+    const position = await getPreciseDevicePosition({ timeoutMs: 8000, desiredAccuracyM: 25 });
     const lat = Number(position.coords.latitude);
     const lon = Number(position.coords.longitude);
+    const accuracy = Number(position.coords.accuracy);
+    const accuracyMessage =
+      Number.isFinite(accuracy) && accuracy > 100
+        ? `GPS accuracy is ~${Math.round(accuracy)}m (indoor signal). Please drag the pin to your exact entrance.`
+        : "Precise phone location locked. Check the pin before using it.";
+    const lowAccuracyNote =
+      Number.isFinite(accuracy) && accuracy > 100
+        ? ` (GPS ±${Math.round(accuracy)}m — drag pin to adjust)`
+        : "";
     addressPickerMap?.setView([lat, lon], 18);
     await selectMapPoint(lat, lon, {
-      message: "Your current location is selected. Check the pin before using it."
+      message: accuracyMessage,
+      suffixNote: lowAccuracyNote,
+      accuracyMeters: accuracy
     });
+    if (lowAccuracyNote) {
+      showToast("Indoor GPS may be off by " + Math.round(accuracy) + "m. Drag the pin to adjust.");
+    }
   } catch (error) {
     if (selectedText) {
       selectedText.textContent =
-        "Location could not be used. Allow location permission or place the pin manually.";
+        "Location could not be used. Allow precise location permission or place the pin manually.";
     }
     showToast("Location unavailable. You can still choose a point on the map.");
   } finally {
@@ -11197,7 +11606,26 @@ async function useCurrentDeviceLocation() {
   }
 }
 
-function openInAppAddressPicker(prefix) {
+function ensureAddressPickerMapInitialized() {
+  if (!addressPickerMap) {
+    addressPickerMap = L.map('addressMapCanvas', {
+      zoomControl: true,
+      attributionControl: false
+    }).setView(PILANI_MAP_CENTER, 15);
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19
+    }).addTo(addressPickerMap);
+
+    addressPickerMap.on('click', event => {
+      setAddressPickerAccuracyCircle(null, null, null);
+      selectMapPoint(event.latlng.lat, event.latlng.lng);
+    });
+  }
+  addressPickerMap.invalidateSize();
+}
+
+function openInAppAddressPicker(prefix, { autoLocate = false } = {}) {
   const { modal, selectedText, useBtn } = getAddressMapElements();
   if (!modal || !window.L) {
     showToast("Map load nahi hua. Internet check karke retry karein");
@@ -11205,34 +11633,92 @@ function openInAppAddressPicker(prefix) {
   }
 
   activeAddressMapPrefix = prefix;
+  activeSavedAddressMapId = null;
   selectedMapAddress = null;
+  updateAddressMapCoordsBar(null, null);
+  setAddressPickerAccuracyCircle(null, null, null);
   if (addressPickerMarker && addressPickerMap) {
     addressPickerMap.removeLayer(addressPickerMarker);
     addressPickerMarker = null;
   }
   modal.classList.add('active');
   if (selectedText) selectedText.textContent = "Map par exact delivery point tap karein...";
-  if (useBtn) useBtn.disabled = true;
+  if (useBtn) {
+    useBtn.textContent = "Use This Location";
+    useBtn.disabled = true;
+  }
 
   setTimeout(() => {
-    if (!addressPickerMap) {
-      addressPickerMap = L.map('addressMapCanvas', {
-        zoomControl: true,
-        attributionControl: false
-      }).setView(PILANI_MAP_CENTER, 15);
+    ensureAddressPickerMapInitialized();
+    addressPickerMap.setView(PILANI_MAP_CENTER, 15);
 
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        maxZoom: 19
-      }).addTo(addressPickerMap);
-
-      addressPickerMap.on('click', event => {
-        selectMapPoint(event.latlng.lat, event.latlng.lng);
-      });
+    if (autoLocate) {
+      useCurrentDeviceLocation();
+      return;
     }
 
-    addressPickerMap.invalidateSize();
+    const savedCoords = getSelectedAddressCoords(prefix);
+    if (savedCoords.latitude !== null && savedCoords.longitude !== null) {
+      addressPickerMap.setView([savedCoords.latitude, savedCoords.longitude], 18);
+      selectMapPoint(savedCoords.latitude, savedCoords.longitude, {
+        message: "Saved GPS pin loaded. Drag or tap the map to adjust."
+      });
+      return;
+    }
+
+    const formAddress = getAddressFormData(prefix);
+    if (formAddress.house || formAddress.street || formAddress.town) {
+      pinTypedAddressOnMap(prefix);
+    } else {
+      useCurrentDeviceLocation();
+    }
+  }, 80);
+}
+
+function openSavedAddressOnMap(addressId) {
+  const address = getSavedAddresses().find(item => item.id === addressId);
+  if (!address) return;
+
+  const { modal, selectedText, useBtn } = getAddressMapElements();
+  if (!modal || !window.L) {
+    showToast("Map load nahi hua. Internet check karke retry karein");
+    return;
+  }
+
+  activeAddressMapPrefix = null;
+  activeSavedAddressMapId = addressId;
+  selectedMapAddress = null;
+  updateAddressMapCoordsBar(null, null);
+  setAddressPickerAccuracyCircle(null, null, null);
+  if (addressPickerMarker && addressPickerMap) {
+    addressPickerMap.removeLayer(addressPickerMarker);
+    addressPickerMarker = null;
+  }
+  modal.classList.add('active');
+  if (useBtn) {
+    useBtn.textContent = "Save Updated Pin";
+    useBtn.disabled = true;
+  }
+
+  const lat = mrNormalizeCoordinate(address.latitude, -90, 90);
+  const lon = mrNormalizeCoordinate(address.longitude, -180, 180);
+
+  setTimeout(() => {
+    ensureAddressPickerMapInitialized();
+
+    if (lat !== null && lon !== null) {
+      addressPickerMap.setView([lat, lon], 18);
+      selectMapPoint(lat, lon, {
+        message: `${address.name}: ${buildAddressSearchText(address)}`
+      });
+      return;
+    }
+
     addressPickerMap.setView(PILANI_MAP_CENTER, 15);
-    pinTypedAddressOnMap(prefix);
+    if (selectedText) {
+      selectedText.textContent =
+        "No GPS pin saved on this address yet. Tap 'Use My Precise Location' or tap the map to pin it.";
+    }
   }, 80);
 }
 
@@ -11240,6 +11726,11 @@ function closeInAppAddressPicker() {
   const { modal } = getAddressMapElements();
   modal?.classList.remove('active');
   activeAddressMapPrefix = null;
+  activeSavedAddressMapId = null;
+  if (activeReverseGeocodeController) {
+    activeReverseGeocodeController.abort();
+    activeReverseGeocodeController = null;
+  }
 }
 
 function getTownFromReverseAddress(address = {}) {
@@ -11348,6 +11839,7 @@ function placeAddressPickerMarker(lat, lon) {
 
     addressPickerMarker.on('dragend', event => {
       const position = event.target.getLatLng();
+      setAddressPickerAccuracyCircle(null, null, null);
       selectMapPoint(position.lat, position.lng, {
         message: "Pin adjusted. Ye location use karne ke liye button dabayein."
       });
@@ -11357,13 +11849,21 @@ function placeAddressPickerMarker(lat, lon) {
   }
 }
 
-async function selectMapPoint(lat, lon, { message = "" } = {}) {
+async function selectMapPoint(lat, lon, { message = "", suffixNote = "", accuracyMeters = null } = {}) {
   const { selectedText, useBtn } = getAddressMapElements();
 
   if (!addressPickerMap) return;
 
+  const requestId = ++latestMapSelectionId;
+  if (activeReverseGeocodeController) {
+    activeReverseGeocodeController.abort();
+    activeReverseGeocodeController = null;
+  }
+
   if (!isWithinPilaniDeliveryArea(lat, lon)) {
     selectedMapAddress = null;
+    updateAddressMapCoordsBar(lat, lon, accuracyMeters);
+    setAddressPickerAccuracyCircle(null, null, null);
     if (selectedText) {
       selectedText.textContent = "This location is outside the current Pilani delivery area.";
     }
@@ -11372,20 +11872,41 @@ async function selectMapPoint(lat, lon, { message = "" } = {}) {
   }
 
   placeAddressPickerMarker(lat, lon);
+  setAddressPickerAccuracyCircle(lat, lon, accuracyMeters);
+  updateAddressMapCoordsBar(lat, lon, accuracyMeters);
+
+  // Immediately allow saving the exact pin even if reverse-geocode is slow
+  selectedMapAddress = {
+    house: "",
+    street: "",
+    town: "Pilani",
+    pin: "333031",
+    city: "Pilani",
+    state: "Rajasthan",
+    displayName: `${lat.toFixed(5)}, ${lon.toFixed(5)}`,
+    lat,
+    lon
+  };
 
   if (selectedText) selectedText.textContent = message || "Address fetch ho raha hai...";
-  if (useBtn) useBtn.disabled = true;
+  if (useBtn) useBtn.disabled = false;
+
+  const controller = new AbortController();
+  activeReverseGeocodeController = controller;
 
   try {
     const url =
       `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&addressdetails=1`;
     const response = await fetch(url, {
-      headers: { Accept: 'application/json' }
+      headers: { Accept: 'application/json' },
+      signal: controller.signal
     });
 
     if (!response.ok) throw new Error("Reverse geocode failed");
 
     const data = await response.json();
+    if (requestId !== latestMapSelectionId) return;
+
     const reverseAddress = data.address || {};
     const displayParts = String(data.display_name || "")
       .split(',')
@@ -11404,25 +11925,19 @@ async function selectMapPoint(lat, lon, { message = "" } = {}) {
     };
 
     selectedMapAddress = filledAddress;
-    if (selectedText) selectedText.textContent = filledAddress.displayName;
+    if (selectedText) selectedText.textContent = `${filledAddress.displayName}${suffixNote}`;
     if (useBtn) useBtn.disabled = false;
   } catch (error) {
-    selectedMapAddress = {
-      house: "",
-      street: "",
-      town: "Pilani",
-      pin: "333031",
-      city: "Pilani",
-      state: "Rajasthan",
-      displayName: `${lat.toFixed(5)}, ${lon.toFixed(5)}`,
-      lat,
-      lon
-    };
+    if (error?.name === "AbortError" || requestId !== latestMapSelectionId) return;
     if (selectedText) {
       selectedText.textContent =
-        "Address auto-fetch nahi hua. Pin save hoga, house/street manually complete kar sakte hain.";
+        `Pin locked at ${lat.toFixed(5)}, ${lon.toFixed(5)}${suffixNote}. House/street manually complete kar sakte hain.`;
     }
     if (useBtn) useBtn.disabled = false;
+  } finally {
+    if (activeReverseGeocodeController === controller) {
+      activeReverseGeocodeController = null;
+    }
   }
 }
 
@@ -11435,7 +11950,36 @@ function setInputValueIfFound(id, value, { overwrite = true } = {}) {
 }
 
 function useSelectedMapLocation() {
-  if (!activeAddressMapPrefix || !selectedMapAddress) {
+  if (!selectedMapAddress) {
+    showToast("Please select location on map first");
+    return;
+  }
+
+  // Saved-address direct view/adjust mode
+  if (activeSavedAddressMapId) {
+    const targetId = activeSavedAddressMapId;
+    const lat = mrNormalizeCoordinate(selectedMapAddress.lat, -90, 90);
+    const lon = mrNormalizeCoordinate(selectedMapAddress.lon, -180, 180);
+    if (lat === null || lon === null) {
+      showToast("Please select a valid point on the map");
+      return;
+    }
+
+    const updatedAddresses = getSavedAddresses().map(item =>
+      item.id === targetId
+        ? { ...item, latitude: lat, longitude: lon }
+        : item
+    );
+    setSavedAddresses(updatedAddresses);
+    closeInAppAddressPicker();
+    renderAddresses();
+    renderProfileAddresses();
+    renderCartAddressPage();
+    showToast("Exact map pin saved");
+    return;
+  }
+
+  if (!activeAddressMapPrefix) {
     showToast("Please select location on map first");
     return;
   }
@@ -11443,7 +11987,7 @@ function useSelectedMapLocation() {
   const prefix = activeAddressMapPrefix;
 
   setInputValueIfFound(`${prefix}House`, selectedMapAddress.house, {
-    overwrite: Boolean(selectedMapAddress.house)
+    overwrite: false
   });
   setInputValueIfFound(`${prefix}Street`, selectedMapAddress.street, { overwrite: true });
   setInputValueIfFound(`${prefix}Town`, selectedMapAddress.town, { overwrite: true });
@@ -11451,6 +11995,7 @@ function useSelectedMapLocation() {
   setInputValueIfFound(`${prefix}City`, "Pilani", { overwrite: true });
   setInputValueIfFound(`${prefix}State`, "Rajasthan", { overwrite: true });
 
+  setSelectedAddressCoords(prefix, selectedMapAddress.lat, selectedMapAddress.lon);
   const verifiedText = buildAddressSearchText(getAddressFormData(prefix));
   setVerifiedAddressText(prefix, verifiedText);
   sessionStorage.removeItem(getAddressPendingKey(prefix));
@@ -11470,15 +12015,117 @@ function resetAddressFormVerification(prefix) {
 
 function hydrateAddressFormVerification(prefix, address) {
   setVerifiedAddressText(prefix, buildAddressSearchText(address));
+  setSelectedAddressCoords(prefix, address?.latitude, address?.longitude);
   updateAddressMapNote(prefix);
 }
 
 function renderAddressMapButton(address) {
-  const url =
-    `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(buildAddressSearchText(address))}`;
+  const lat = mrNormalizeCoordinate(address?.latitude, -90, 90);
+  const lon = mrNormalizeCoordinate(address?.longitude, -180, 180);
+  const title = lat !== null && lon !== null
+    ? "View or adjust saved GPS pin on map"
+    : "Pin this address on map";
   return `
-    <button type="button" class="address-map-btn" data-open-address-map="${url}" title="Open this address on map">📍</button>
+    <button type="button" class="address-map-btn" data-saved-address-map-id="${address.id}" title="${title}">📍</button>
   `;
+}
+
+function renderSavedAddressPinPreview(address, contextKey = "saved") {
+  const lat = mrNormalizeCoordinate(address?.latitude, -90, 90);
+  const lon = mrNormalizeCoordinate(address?.longitude, -180, 180);
+
+  if (lat === null || lon === null) {
+    return `
+      <button type="button" class="address-pin-chip unpinned" data-saved-address-map-id="${address.id}">
+        📍 Pin exact GPS location on map
+      </button>
+    `;
+  }
+
+  const mapId = `mini-map-${contextKey}-${address.id}`;
+  return `
+    <div
+      class="saved-address-mini-map"
+      data-saved-address-map-id="${address.id}"
+      data-mini-map-id="${mapId}"
+      data-mini-map-lat="${lat}"
+      data-mini-map-lon="${lon}"
+      title="Tap to view or adjust exact pin"
+    >
+      <div class="saved-address-mini-map-canvas" id="${mapId}"></div>
+      <div class="saved-address-mini-map-bar">
+        <span>📍 ${lat.toFixed(5)}, ${lon.toFixed(5)}</span>
+        <span>View / Adjust Pin</span>
+      </div>
+    </div>
+  `;
+}
+
+function mrMountVisibleAddressMiniMaps() {
+  if (!window.L) return;
+
+  // Destroy any stale Leaflet instances whose DOM nodes were removed
+  for (const [key, mapInstance] of mrAddressMiniMaps.entries()) {
+    const container = document.getElementById(key);
+    if (!container || !document.body.contains(container)) {
+      try {
+        mapInstance.remove();
+      } catch (error) {
+        // Ignore teardown errors for detached containers
+      }
+      mrAddressMiniMaps.delete(key);
+    }
+  }
+
+  document.querySelectorAll('[data-mini-map-lat][data-mini-map-lon]').forEach(wrapper => {
+    if (wrapper.hidden) return;
+    const rect = wrapper.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const mapId = wrapper.dataset.miniMapId;
+    const canvas = mapId ? document.getElementById(mapId) : null;
+    if (!canvas) return;
+
+    const lat = mrNormalizeCoordinate(wrapper.dataset.miniMapLat, -90, 90);
+    const lon = mrNormalizeCoordinate(wrapper.dataset.miniMapLon, -180, 180);
+    if (lat === null || lon === null) return;
+
+    const existing = mrAddressMiniMaps.get(mapId);
+    if (existing) {
+      if (existing.getContainer() === canvas) {
+        existing.invalidateSize();
+        existing.setView([lat, lon], 16, { animate: false });
+        return;
+      }
+      try {
+        existing.remove();
+      } catch (error) {
+        // Ignore stale instance cleanup
+      }
+      mrAddressMiniMaps.delete(mapId);
+    }
+
+    const miniMap = L.map(canvas, {
+      center: [lat, lon],
+      zoom: 16,
+      zoomControl: false,
+      attributionControl: false,
+      dragging: false,
+      scrollWheelZoom: false,
+      touchZoom: false,
+      doubleClickZoom: false,
+      boxZoom: false,
+      keyboard: false,
+      tap: false
+    });
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19
+    }).addTo(miniMap);
+
+    L.marker([lat, lon], { interactive: false }).addTo(miniMap);
+    mrAddressMiniMaps.set(mapId, miniMap);
+  });
 }
 
 const addressToggle =
@@ -11529,7 +12176,7 @@ function saveCheckoutAddress() {
     document.getElementById('addressName').value.trim();
 
   const mobile =
-    document.getElementById('addressMobile').value.trim();
+    mrNormalizeMobile(document.getElementById('addressMobile').value);
 
   const pin = '333031';
 
@@ -11551,9 +12198,15 @@ function saveCheckoutAddress() {
     return;
   }
 
+  if (!mrIsValidMobile(mobile)) {
+    alert("Please enter a valid 10 digit mobile number");
+    return;
+  }
+
   if (!ensureAddressMapVerified('address')) return;
 
   let addresses = getSavedAddresses();
+  const coords = getSelectedAddressCoords('address');
 
   // EDIT MODE
 
@@ -11573,7 +12226,8 @@ function saveCheckoutAddress() {
           street,
           town,
           city,
-          state
+          state,
+          ...coords
         };
       }
 
@@ -11598,7 +12252,8 @@ function saveCheckoutAddress() {
       street,
       town,
       city,
-      state
+      state,
+      ...coords
     });
 
     localStorage.setItem('selectedDeliveryAddressId', id);
@@ -11669,6 +12324,7 @@ function renderAddresses() {
               Mobile:
               <strong>${address.mobile}</strong>
             </p>
+            ${renderSavedAddressPinPreview(address, 'checkout')}
 
             <div class="address-actions">
 
@@ -11701,6 +12357,7 @@ function renderAddresses() {
         renderAddresses();
       });
   });
+  requestAnimationFrame(() => mrMountVisibleAddressMiniMaps());
 }
 function removeAddress(id){
 
@@ -12222,7 +12879,7 @@ function saveProfileAddress() {
   const name =
     document.getElementById('profileAddressName').value.trim();
   const mobile =
-    document.getElementById('profileAddressMobile').value.trim();
+    mrNormalizeMobile(document.getElementById('profileAddressMobile').value);
   const pin = '333031';
   const house =
     document.getElementById('profileAddressHouse').value.trim();
@@ -12238,9 +12895,15 @@ function saveProfileAddress() {
     return;
   }
 
+  if (!mrIsValidMobile(mobile)) {
+    alert("Please enter a valid 10 digit mobile number");
+    return;
+  }
+
   if (!ensureAddressMapVerified('profileAddress')) return;
 
   let addresses = getSavedAddresses();
+  const coords = getSelectedAddressCoords('profileAddress');
 
   if (window.editingProfileAddressId) {
     const editingId = window.editingProfileAddressId;
@@ -12257,7 +12920,8 @@ function saveProfileAddress() {
         street,
         town,
         city,
-        state
+        state,
+        ...coords
       };
     });
 
@@ -12276,7 +12940,8 @@ function saveProfileAddress() {
       street,
       town,
       city,
-      state
+      state,
+      ...coords
     });
 
     localStorage.setItem('selectedDeliveryAddressId', id);
@@ -12323,6 +12988,7 @@ function renderProfileAddresses() {
           <p>${address.city} - ${address.pin}</p>
           <p>${address.state}</p>
           <p>Mobile: <strong>${address.mobile}</strong></p>
+          ${renderSavedAddressPinPreview(address, 'profile')}
           ${renderAddressMapButton(address)}
         </div>
 
@@ -12333,6 +12999,7 @@ function renderProfileAddresses() {
       </article>
     `).join("")}
   `;
+  requestAnimationFrame(() => mrMountVisibleAddressMiniMaps());
 }
 
 const cartAddAddressBtn =
@@ -12400,7 +13067,7 @@ function saveCartAddress() {
   const name =
     document.getElementById('cartAddressName').value.trim();
   const mobile =
-    document.getElementById('cartAddressMobile').value.trim();
+    mrNormalizeMobile(document.getElementById('cartAddressMobile').value);
   const pin = '333031';
   const house =
     document.getElementById('cartAddressHouse').value.trim();
@@ -12416,9 +13083,15 @@ function saveCartAddress() {
     return;
   }
 
+  if (!mrIsValidMobile(mobile)) {
+    alert("Please enter a valid 10 digit mobile number");
+    return;
+  }
+
   if (!ensureAddressMapVerified('cartAddress')) return;
 
   let addresses = getSavedAddresses();
+  const coords = getSelectedAddressCoords('cartAddress');
 
   if (window.editingCartAddressId) {
     addresses = addresses.map(item => {
@@ -12433,7 +13106,8 @@ function saveCartAddress() {
         street,
         town,
         city,
-        state
+        state,
+        ...coords
       };
     });
 
@@ -12453,7 +13127,8 @@ function saveCartAddress() {
       street,
       town,
       city,
-      state
+      state,
+      ...coords
     });
 
     localStorage.setItem('selectedDeliveryAddressId', id);

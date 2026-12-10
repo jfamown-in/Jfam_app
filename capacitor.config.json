@@ -1,11 +1,12 @@
 {
-  "appId": "com.jfam.customer",
+  "appId": "www.jfam.com",
   "appName": "JFAM",
   "webDir": "www",
   "server": {
     "androidScheme": "https"
   },
   "android": {
-    "allowMixedContent": false
+    "allowMixedContent": false,
+    "adjustMarginsForEdgeToEdge": "auto"
   }
 }

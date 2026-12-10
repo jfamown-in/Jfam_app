@@ -6,15 +6,72 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 
+def resolvedVersionCode = (
+    project.findProperty("jfamVersionCode")
+        ?: System.getenv("JFAM_VERSION_CODE")
+        ?: "11"
+).toString().trim().toInteger()
+
+def resolvedVersionName = (
+    project.findProperty("jfamVersionName")
+        ?: System.getenv("JFAM_VERSION_NAME")
+        ?: "1.0.${resolvedVersionCode}"
+).toString().trim()
+
+def allowUnsignedRelease = (
+    project.findProperty("allowUnsignedRelease")
+        ?: System.getenv("ALLOW_UNSIGNED_RELEASE")
+        ?: "false"
+).toString().trim().equalsIgnoreCase("true")
+
+// Prevent generating a release bundle that Google Play will reject for signing mismatch.
+tasks.register("verifyReleaseUploadCertificate") {
+    doLast {
+        if (allowUnsignedRelease && !keystorePropertiesFile.exists()) {
+            logger.warn("allowUnsignedRelease=true: building UNSIGNED release AAB (must be signed locally before Play Console upload).")
+            return
+        }
+        if (!keystorePropertiesFile.exists()) {
+            throw new GradleException("Release upload keystore is missing. Configure android/keystore.properties or GitHub Actions signing secrets.")
+        }
+        def configuredStore = keystoreProperties.getProperty("storeFile")
+        def configuredAlias = keystoreProperties.getProperty("keyAlias")
+        def configuredPassword = keystoreProperties.getProperty("storePassword")
+        if (!configuredStore || !configuredAlias || !configuredPassword) {
+            throw new GradleException("Release upload keystore configuration is incomplete.")
+        }
+        def storePath = file(configuredStore)
+        if (!storePath.isFile()) {
+            throw new GradleException("Configured release upload keystore file was not found at ${storePath}.")
+        }
+        def keyStore = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType())
+        storePath.withInputStream { stream -> keyStore.load(stream, configuredPassword.toCharArray()) }
+        def certificate = keyStore.getCertificate(configuredAlias)
+        if (certificate == null) {
+            throw new GradleException("Configured release key alias '${configuredAlias}' has no certificate.")
+        }
+        def digest = java.security.MessageDigest.getInstance("SHA-1").digest(certificate.encoded)
+        def actual = digest.collect { String.format("%02X", it & 0xff) }.join(":")
+        def expected = "85:51:CF:00:9C:A7:B3:C7:21:54:84:9A:65:52:34:60:F9:D1:3C:AF"
+        if (!actual.equalsIgnoreCase(expected)) {
+            throw new GradleException("Release upload certificate does not match the Play Console upload certificate. Expected ${expected}; found ${actual}.")
+        }
+    }
+}
+
+tasks.matching { it.name == "bundleRelease" || it.name == "assembleRelease" }.configureEach {
+    dependsOn tasks.named("verifyReleaseUploadCertificate")
+}
+
 android {
-    namespace "com.jfam.customer"
+    namespace "www.jfam.com"
     compileSdk rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.jfam.customer"
+        applicationId "www.jfam.com"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -36,7 +93,9 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.release
+            if (keystorePropertiesFile.exists()) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }

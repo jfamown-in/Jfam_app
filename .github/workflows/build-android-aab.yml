@@ -1,0 +1,245 @@
+name: Build Android Release AAB
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "Play Console versionCode (leave blank to auto-increment above 10)"
+        required: false
+        default: ""
+      version_name:
+        description: "Display versionName (e.g. 1.0.11; leave blank for 1.0.<versionCode>)"
+        required: false
+        default: ""
+      allow_unsigned:
+        description: "Allow unsigned AAB if GitHub signing secrets are not set yet"
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-aab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-aab:
+    runs-on: ubuntu-latest
+    env:
+      EXPECTED_UPLOAD_SHA1: "85:51:CF:00:9C:A7:B3:C7:21:54:84:9A:65:52:34:60:F9:D1:3C:AF"
+      EXPECTED_PACKAGE_NAME: "www.jfam.com"
+      MIN_SDK_REQUIRED: "24"
+      TARGET_SDK_REQUIRED: "36"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 36 platform & build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Install dependencies & sync Capacitor Android bundle
+        run: |
+          npm ci
+          npm run build
+          npx cap sync android
+
+      - name: Resolve versionCode and versionName
+        id: version
+        shell: bash
+        run: |
+          INPUT_CODE="${{ inputs.version_code }}"
+          if [[ -n "$INPUT_CODE" ]]; then
+            if ! [[ "$INPUT_CODE" =~ ^[0-9]+$ ]] || (( INPUT_CODE < 11 )); then
+              echo "::error::version_code must be an integer >= 11 (last accepted Play release was 10)."
+              exit 1
+            fi
+            VERSION_CODE="$INPUT_CODE"
+          else
+            VERSION_CODE=$((10 + GITHUB_RUN_NUMBER))
+          fi
+
+          INPUT_NAME="${{ inputs.version_name }}"
+          if [[ -n "$INPUT_NAME" ]]; then
+            VERSION_NAME="$INPUT_NAME"
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            VERSION_NAME="1.0.${VERSION_CODE}"
+          fi
+
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: versionCode=${VERSION_CODE}, versionName=${VERSION_NAME}"
+
+      - name: Configure Play Store upload keystore (if secrets are present)
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > android/app/jfam-play-upload-key.jks
+            cat > android/keystore.properties <<EOF
+          storeFile=jfam-play-upload-key.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Play Store upload keystore configured."
+          elif [[ "${{ inputs.allow_unsigned }}" == "true" ]]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets not set; building UNSIGNED AAB because allow_unsigned=true."
+          else
+            echo "::error::Android signing secrets are missing (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Add them in GitHub Secrets or re-run with allow_unsigned=true."
+            exit 1
+          fi
+
+      - name: Build Android App Bundle (AAB)
+        shell: bash
+        run: |
+          chmod +x android/gradlew
+          cd android
+          GRADLE_ARGS=(
+            ":app:bundleRelease"
+            "-PjfamVersionCode=${{ steps.version.outputs.version_code }}"
+            "-PjfamVersionName=${{ steps.version.outputs.version_name }}"
+          )
+          if [[ "${{ steps.signing.outputs.signed }}" != "true" ]]; then
+            GRADLE_ARGS+=("-PallowUnsignedRelease=true")
+          fi
+          ./gradlew "${GRADLE_ARGS[@]}"
+
+      - name: Verify AAB package name, SDK versions, versionCode, and Play signature
+        id: verify
+        shell: bash
+        run: |
+          SRC_AAB="android/app/build/outputs/bundle/release/app-release.aab"
+          if [[ ! -f "$SRC_AAB" ]]; then
+            echo "::error::Expected AAB not found at $SRC_AAB"
+            exit 1
+          fi
+
+          # Download bundletool to inspect compiled protobuf AndroidManifest inside the AAB
+          BUNDLETOOL_JAR="/tmp/bundletool.jar"
+          curl -fsSL -o "$BUNDLETOOL_JAR" \
+            "https://github.com/google/bundletool/releases/download/1.18.1/bundletool-all-1.18.1.jar"
+
+          java -jar "$BUNDLETOOL_JAR" dump manifest --bundle="$SRC_AAB" > /tmp/aab_manifest.xml
+
+          eval "$(python3 - <<'PY'
+          import shlex, sys, xml.etree.ElementTree as ET
+          NS = {"android": "http://schemas.android.com/apk/res/android"}
+          A = "{http://schemas.android.com/apk/res/android}"
+          root = ET.parse("/tmp/aab_manifest.xml").getroot()
+          pkg = root.attrib.get("package", "")
+          vcode = int(root.attrib.get(A + "versionCode", "0"), 0)
+          vname = root.attrib.get(A + "versionName", "")
+          uses_sdk = root.find("uses-sdk")
+          min_sdk = int(uses_sdk.attrib.get(A + "minSdkVersion", "0"), 0) if uses_sdk is not None else 0
+          target_sdk = int(uses_sdk.attrib.get(A + "targetSdkVersion", "0"), 0) if uses_sdk is not None else 0
+          app = root.find("application")
+          debuggable = (app.attrib.get(A + "debuggable", "false").lower() == "true") if app is not None else False
+          activities = [el.attrib.get(A + "name", "") for el in (app.findall("activity") if app is not None else [])]
+          has_main = any("MainActivity" in name for name in activities)
+          for k, v in [
+              ("PKG", pkg),
+              ("VCODE", str(vcode)),
+              ("VNAME", vname),
+              ("MIN_SDK", str(min_sdk)),
+              ("TARGET_SDK", str(target_sdk)),
+              ("DEBUGGABLE", "true" if debuggable else "false"),
+              ("HAS_MAIN_ACTIVITY", "true" if has_main else "false"),
+          ]:
+              print(f"{k}={shlex.quote(v)}")
+          PY
+          )"
+
+          echo "Verified AAB Manifest:"
+          echo "  package:          $PKG"
+          echo "  versionCode:      $VCODE"
+          echo "  versionName:      $VNAME"
+          echo "  minSdkVersion:    $MIN_SDK"
+          echo "  targetSdkVersion: $TARGET_SDK"
+          echo "  debuggable:       $DEBUGGABLE"
+          echo "  MainActivity:     $HAS_MAIN_ACTIVITY"
+
+          [[ "$PKG" == "$EXPECTED_PACKAGE_NAME" ]] || { echo "::error::Wrong package name: $PKG (expected $EXPECTED_PACKAGE_NAME)"; exit 1; }
+          [[ "$VCODE" == "${{ steps.version.outputs.version_code }}" ]] || { echo "::error::versionCode mismatch: $VCODE"; exit 1; }
+          (( MIN_SDK >= MIN_SDK_REQUIRED )) || { echo "::error::minSdkVersion $MIN_SDK is below required $MIN_SDK_REQUIRED"; exit 1; }
+          (( TARGET_SDK >= TARGET_SDK_REQUIRED )) || { echo "::error::targetSdkVersion $TARGET_SDK is below required $TARGET_SDK_REQUIRED"; exit 1; }
+          [[ "$DEBUGGABLE" != "true" ]] || { echo "::error::AAB is debuggable! Play Console rejects debuggable release builds."; exit 1; }
+          [[ "$HAS_MAIN_ACTIVITY" == "true" ]] || { echo "::error::MainActivity is missing from compiled AndroidManifest.xml"; exit 1; }
+
+          mkdir -p dist
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            jarsigner -verify -strict "$SRC_AAB"
+            ACTUAL_SHA1="$(keytool -printcert -jarfile "$SRC_AAB" | awk '/SHA1:/ {print $2; exit}')"
+            echo "  upload cert SHA1: $ACTUAL_SHA1"
+            if [[ "${ACTUAL_SHA1^^}" != "${EXPECTED_UPLOAD_SHA1^^}" ]]; then
+              echo "::error::AAB signed with wrong key! Found $ACTUAL_SHA1, expected $EXPECTED_UPLOAD_SHA1"
+              exit 1
+            fi
+            OUT_NAME="JFAM-Play-Release-v${VCODE}.aab"
+          else
+            OUT_NAME="JFAM-Play-Release-v${VCODE}-UNSIGNED.aab"
+          fi
+
+          cp "$SRC_AAB" "dist/${OUT_NAME}"
+          echo "artifact_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "artifact_path=dist/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Android Release AAB Ready"
+            echo ""
+            echo "- **File:** \`${OUT_NAME}\`"
+            echo "- **Package (\`applicationId\`):** \`${PKG}\`"
+            echo "- **Version:** \`${VNAME}\` (\`versionCode: ${VCODE}\`)"
+            echo "- **SDK:** \`minSdk ${MIN_SDK}\` / \`targetSdk ${TARGET_SDK}\`"
+            if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+              echo "- **Signature:** Verified (\`jarsigner -verify -strict\`) — matches Play Console SHA-1 \`${EXPECTED_UPLOAD_SHA1}\`"
+            else
+              echo "- **Signature:** UNSIGNED — sign locally with \`jfam-play-upload-key.jks\` before uploading to Play Console."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.verify.outputs.artifact_name }}
+          path: ${{ steps.verify.outputs.artifact_path }}
+          retention-days: 30
+
+      - name: Clean up keystore files
+        if: always()
+        run: |
+          rm -f android/app/jfam-play-upload-key.jks android/keystore.properties

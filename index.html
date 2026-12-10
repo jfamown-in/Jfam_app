@@ -833,11 +833,13 @@
           <h3>ADDRESS</h3>
           <button type="button" class="address-map-btn" data-address-map-prefix="profileAddress" title="Open and verify this address on map">📍</button>
         </div>
+        <button type="button" class="address-gps-cta" data-address-gps-prefix="profileAddress">📍 Use Current Location (GPS)</button>
         <input type="text" id="profileAddressPincode" value="333031" readonly style="background:#f0f0f0;color:#555;">
         <input type="text" id="profileAddressHouse" placeholder="House Number/Tower/Block*">
         <input type="text" id="profileAddressStreet" placeholder="Address (locality, building, street)*">
         <input type="text" id="profileAddressTown" placeholder="Locality / Town*">
         <p class="address-map-note" data-address-map-note="profileAddress">Select on the map for more exact information</p>
+        <div class="address-inline-map-preview" data-address-map-preview="profileAddress" hidden></div>
 
         <div class="city-state-row">
           <input type="text" id="profileAddressCity" value="Pilani" readonly style="background:#f0f0f0;color:#555;">
@@ -1821,12 +1823,14 @@
       <div class="dc-address-form" id="dcAddressForm">
         <button type="button" class="address-map-btn dc-address-map-btn" data-address-map-prefix="dcAddress" title="Open and verify this address on map">📍</button>
         <p class="deliverable-note">DELIVERABLE IN PILANI i.e. (333031 ONLY)</p>
+        <button type="button" class="address-gps-cta" data-address-gps-prefix="dcAddress">📍 Use Current Location (GPS)</button>
         <input type="text" id="dcAddressName" placeholder="Name*" maxlength="40" autocomplete="off">
         <input type="tel" id="dcAddressMobile" placeholder="Mobile No*" maxlength="10" inputmode="numeric" autocomplete="off">
         <input type="text" id="dcAddressHouse" placeholder="House Number/Tower/Block*">
         <input type="text" id="dcAddressStreet" placeholder="Address (locality, building, street)*">
         <input type="text" id="dcAddressTown" placeholder="Locality / Town*">
         <p class="address-map-note dc-address-map-note" data-address-map-note="dcAddress">Select on the map for more exact information</p>
+        <div class="address-inline-map-preview" data-address-map-preview="dcAddress" hidden></div>
         <div class="dc-address-actions">
           <button type="button" id="dcCancelAddressBtn">Cancel</button>
           <button type="button" id="dcSaveAddressBtn">Save Address</button>
@@ -1863,11 +1867,13 @@
             <h3>ADDRESS</h3>
             <button type="button" class="address-map-btn" data-address-map-prefix="cartAddress" title="Open and verify this address on map">📍</button>
           </div>
+          <button type="button" class="address-gps-cta" data-address-gps-prefix="cartAddress">📍 Use Current Location (GPS)</button>
           <input type="text" id="cartAddressPincode" value="333031" readonly style="background:#f0f0f0;color:#555;">
           <input type="text" id="cartAddressHouse" placeholder="House Number/Tower/Block*">
           <input type="text" id="cartAddressStreet" placeholder="Address (locality, building, street)*">
           <input type="text" id="cartAddressTown" placeholder="Locality / Town*">
           <p class="address-map-note" data-address-map-note="cartAddress">Select on the map for more exact information</p>
+          <div class="address-inline-map-preview" data-address-map-preview="cartAddress" hidden></div>
 
           <div class="city-state-row">
             <input type="text" id="cartAddressCity" value="Pilani" readonly style="background:#f0f0f0;color:#555;">
@@ -2062,6 +2068,7 @@
         <h3>ADDRESS</h3>
         <button type="button" class="address-map-btn" data-address-map-prefix="address" title="Open and verify this address on map">📍</button>
       </div>
+      <button type="button" class="address-gps-cta" data-address-gps-prefix="address">📍 Use Current Location (GPS)</button>
       <input type="text" id="addressPincode" value="333031" readonly style="background:#f0f0f0;color:#555;">
 
       <input type="text" id="addressHouse" placeholder="House Number/Tower/Block*">
@@ -2070,6 +2077,7 @@
 
       <input type="text" id="addressTown" placeholder="Locality / Town*">
       <p class="address-map-note" data-address-map-note="address">Select on the map for more exact information</p>
+      <div class="address-inline-map-preview" data-address-map-preview="address" hidden></div>
 
       <div class="city-state-row">
 
@@ -2181,9 +2189,13 @@
         <button type="button" id="addressMapCloseBtn">×</button>
       </div>
       <div id="addressMapCanvas"></div>
+      <div class="address-map-coords-bar" id="addressMapCoordsBar" hidden>
+        <span id="addressMapCoordsBadge"></span>
+        <a id="addressMapExternalLink" href="#" target="_blank" rel="noopener noreferrer" hidden>Google Maps ↗</a>
+      </div>
       <p class="address-map-selected" id="addressMapSelectedText" role="status" aria-live="polite">Location select karein...</p>
       <div class="address-map-actions">
-        <button type="button" id="addressMapLocateBtn">Use My Location</button>
+        <button type="button" id="addressMapLocateBtn">Use My Precise Location</button>
         <button type="button" id="addressMapCancelBtn">Cancel</button>
         <button type="button" id="addressMapUseBtn" disabled>Use This Location</button>
       </div>

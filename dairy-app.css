@@ -5700,6 +5700,129 @@ button:disabled {
   cursor:not-allowed;
 }
 
+.address-map-coords-bar{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:6px 14px;
+  border-top:1px solid #e5e7eb;
+  background:#eef7fc;
+  color:#14558f;
+  font-size:11px;
+  font-weight:800;
+}
+
+.address-map-coords-bar[hidden]{
+  display:none;
+}
+
+#addressMapExternalLink{
+  color:#14558f;
+  text-decoration:none;
+  white-space:nowrap;
+  padding:2px 7px;
+  border-radius:999px;
+  background:#ffffff;
+  border:1px solid #b8ddef;
+  font-size:11px;
+  font-weight:800;
+}
+
+.address-gps-cta{
+  width:100%;
+  min-height:40px;
+  margin:2px 0 8px;
+  padding:8px 12px;
+  border-radius:10px;
+  border:1px solid #a8d9ef;
+  background:#e7f6ff;
+  color:#14558f;
+  font-size:12.5px;
+  font-weight:900;
+  cursor:pointer;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+}
+
+.address-gps-cta:active{
+  transform:scale(0.99);
+}
+
+.address-map-note.pinned{
+  display:block;
+  padding:6px 9px;
+  border-radius:8px;
+  background:#ecfdf3;
+  border:1px solid #bbf7d0;
+  color:#166534;
+  font-weight:800;
+}
+
+.address-inline-map-preview,
+.saved-address-mini-map{
+  position:relative;
+  width:100%;
+  height:124px;
+  margin:8px 0 10px;
+  border-radius:10px;
+  border:1px solid #cfe3f0;
+  overflow:hidden;
+  background:#eef2f7;
+  cursor:pointer;
+}
+
+.address-inline-map-preview[hidden]{
+  display:none;
+}
+
+.saved-address-mini-map-canvas{
+  width:100%;
+  height:100%;
+  pointer-events:none;
+}
+
+.saved-address-mini-map-bar{
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  z-index:450;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:5px 9px;
+  background:rgba(15, 23, 42, 0.72);
+  color:#ffffff;
+  font-size:11px;
+  font-weight:800;
+  backdrop-filter:blur(4px);
+}
+
+.address-pin-chip{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  margin-top:4px;
+  padding:3px 8px;
+  border-radius:999px;
+  background:#ecfdf3;
+  border:1px solid #bbf7d0;
+  color:#166534;
+  font-size:11px;
+  font-weight:800;
+  cursor:pointer;
+}
+
+.address-pin-chip.unpinned{
+  background:#fff7ed;
+  border-color:#fed7aa;
+  color:#9a3412;
+}
+
 .deliverable-note{
   display:inline-flex;
   align-items:center;
